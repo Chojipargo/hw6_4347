@@ -24,11 +24,11 @@
       <b>Query Execution Mode:</b><br>
       <label>
         <input type="radio" name="mode" value="vulnerable" checked onchange="doSearch()">
-        Part (a): Vulnerable (String Concatenation — mixes code &amp; data)
+        Part (a): Vulnerable
       </label><br>
       <label>
         <input type="radio" name="mode" value="prepared" onchange="doSearch()">
-        Part (b): Secure (Prepared Statement with <code>?</code> placeholders &amp; <code>bind_param</code>)
+        Part (b): Secure
       </label>
     </p>
 
