@@ -60,9 +60,12 @@
 
   <hr>
 
+  
   <h2>Generated SQL</h2>
-  <p>This is the exact SQL string sent to the database engine:</p>
-  <pre id="query">SELECT * FROM users WHERE 1=1;</pre>
+  <div id="channel_view">
+    <p>This is the exact SQL string sent to the database engine:</p>
+    <pre id="query">SELECT * FROM users WHERE 1=1;</pre>
+  </div>
 
   <p id="status"></p>
 
@@ -313,7 +316,7 @@ function doSearch(){
     const where = buildWhereVulnerable(inp);
     const fullSql = 'SELECT * FROM users WHERE ' + where + ';';
     channelView.innerHTML =
-      '<p><b>Single Channel (Code + Data mixed together):</b></p>' +
+      '<p><b>This is the exact SQL string sent to the database engine:</b></p>' +
       '<pre id="query">' + esc(fullSql) + '</pre>';
 
     try{
@@ -335,9 +338,9 @@ function doSearch(){
     const sqlTemplate = 'SELECT * FROM users WHERE ' + whereTemplate + ';';
 
     channelView.innerHTML =
-      '<p><b>1. Code Channel — <code>prepare($sql)</code> (compiled before data arrives):</b></p>' +
+      '<p><b>This is the exact SQL string sent to the database engine:</b></p>' +
       '<pre>' + esc(sqlTemplate) + '</pre>' +
-      '<p><b>2. Data Channel — <code>bind_param("' + esc(types) + '", ...)</code> (treated strictly as literal values):</b></p>' +
+      '<p><b>This is the exact data channel bound to the prepared statement (treated strictly as literal values):</b></p>' +
       '<pre>' + (values.length ? esc(JSON.stringify(values)) : '[] (no parameters bound)') + '</pre>';
 
     try{
