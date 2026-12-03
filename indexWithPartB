@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SQL Injection Demonstration — Employee Lookup</title>
+</head>
+<body>
+  <h1>Employee Records — Database Lookup</h1>
+  <p>
+    A deliberately vulnerable search form for a database-security lecture. It builds a real
+    <code>SELECT</code> query from your input by string concatenation and runs it against an
+    in-browser <code>users</code> table using a small SQL WHERE-clause interpreter &mdash; so the
+    injection genuinely changes the query logic, it is not faked.
+  </p>
+
+  <hr>
+
+  <h2>Lookup Form</h2>
+  <p>Enter one or more fields. Records matching <b>all</b> non-empty fields are returned.</p>
+
+  <form onsubmit="doSearch(); return false;">
+    <p>
+      <b>Query Execution Mode:</b><br>
+      <label>
+        <input type="radio" name="mode" value="vulnerable" checked onchange="doSearch()">
+        Part (a): Vulnerable (String Concatenation — mixes code &amp; data)
+      </label><br>
+      <label>
+        <input type="radio" name="mode" value="prepared" onchange="doSearch()">
+        Part (b): Secure (Prepared Statement with <code>?</code> placeholders &amp; <code>bind_param</code>)
+      </label>
+    </p>
+
+    <p><label>User ID: <input type="text" id="f_id"></label></p>
+    <p><label>Username: <input type="text" id="f_username"></label></p>
+    <p><label>Department: <input type="text" id="f_department"></label></p>
+    <p><label>Email: <input type="text" id="f_email"></label></p>
+    <p><label>Password: <input type="password" id="f_password"></label></p>
+
+    <p>
+      <button type="submit">Search Database</button>
+      <button type="button" onclick="clearForm()">Clear</button>
+    </p>
+  </form>
+
+  <p><b>Attack Presets (Test in both modes to compare):</b></p>
+  <ul>
+    <li>
+      <button type="button" onclick="presetLogin()">Auth bypass (login)</button>
+      &mdash; Username = <code>admin' -- </code>, Password = <code>anything</code>
+      (In Part A, <code>--</code> comments out the password check; in Part B, it is treated as literal text)
+    </li>
+    <li>
+      <button type="button" onclick="presetDumpAll()">Dump all records (OR 1=1)</button>
+      &mdash; Department = <code>' OR '1'='1</code>
+      (In Part A, makes the WHERE clause always true; in Part B, searches literally for that string)
+    </li>
+  </ul>
+
+  <hr>
+
+  <h2>Generated SQL</h2>
+  <p>This is the exact SQL string sent to the database engine:</p>
+  <pre id="query">SELECT * FROM users WHERE 1=1;</pre>
+
+  <p id="status"></p>
+
+  <h2>Result Set</h2>
+  <div id="results"><p><i>Run a search to see rows.</i></p></div>
+
+<script>
+/* ---------------------------------------------------------------------------
+   Seed data — a fake "users" table. (All data is fictional.)
+---------------------------------------------------------------------------- */
+const TABLE = [
+  {id:1, username:'admin',   password:'S3cr3t!Root',  full_name:'Alice Admin',  email:'admin@acme.example',  department:'IT',          salary:142000, role:'superuser'},
+  {id:2, username:'jdoe',    password:'hunter2',      full_name:'John Doe',     email:'jdoe@acme.example',   department:'Engineering', salary:98000,  role:'user'},
+  {id:3, username:'msmith',  password:'passw0rd',     full_name:'Maria Smith',  email:'msmith@acme.example', department:'Engineering', salary:105000, role:'user'},
+  {id:4, username:'bwayne',  password:'g0thamN1ght',  full_name:'Bruce Wayne',  email:'bwayne@acme.example', department:'Finance',     salary:220000, role:'manager'},
+  {id:5, username:'ckent',   password:'dailyPlan3t',  full_name:'Clark Kent',   email:'ckent@acme.example',  department:'Marketing',   salary:76000,  role:'user'},
+  {id:6, username:'dprince', password:'l4ss0!',       full_name:'Diana Prince', email:'dprince@acme.example',department:'Engineering', salary:112000, role:'lead'},
+  {id:7, username:'pparker', password:'spidey@2024',  full_name:'Peter Parker', email:'pparker@acme.example',department:'Research',    salary:68000,  role:'intern'},
+  {id:8, username:'twayne',  password:'r0bin!',       full_name:'Tim Wayne',    email:'twayne@acme.example', department:'Finance',     salary:54000,  role:'user'},
+];
+
+const COLS = ['id','username','password','full_name','email','department','salary','role'];
+
+
+function stripComments(sql){
+  const i = sql.indexOf('--');
+  return i === -1 ? sql : sql.slice(0, i);
+}
+
+function tokenize(sql){
+  const toks = [];
+  let i = 0;
+  const s = stripComments(sql);
+  while(i < s.length){
+    const c = s[i];
+    if(/\s/.test(c)){ i++; continue; }
+    if(c === "'"){
+      let j = i+1, val = '';
+      while(j < s.length && s[j] !== "'"){ val += s[j]; j++; }
+      if(j >= s.length) throw new Error("unterminated string literal");
+      toks.push({t:'str', v:val});
+      i = j+1; continue;
+    }
+    if(c === '?'){ toks.push({t:'param'}); i++; continue; }
+    if(c === '(' || c === ')'){ toks.push({t:c}); i++; continue; }
+    if(c === '='){ toks.push({t:'op', v:'='}); i++; continue; }
+    if(/[0-9]/.test(c)){
+      let j = i, num = '';
+      while(j < s.length && /[0-9.]/.test(s[j])){ num += s[j]; j++; }
+      toks.push({t:'num', v:num});
+      i = j; continue;
+    }
+    if(/[A-Za-z_]/.test(c)){
+      let j = i, id = '';
+      while(j < s.length && /[A-Za-z0-9_]/.test(s[j])){ id += s[j]; j++; }
+      const up = id.toUpperCase();
+      if(up === 'AND' || up === 'OR') toks.push({t:'bool', v:up});
+      else toks.push({t:'id', v:id});
+      i = j; continue;
+    }
+    throw new Error("unexpected character: " + c);
+  }
+  return toks;
+}
+
+function makeEvaluator(toks){
+  let p = 0;
+  let paramIdx = 0;
+  const peek = () => toks[p];
+  const next = () => toks[p++];
+
+  function parseOr(){
+    let left = parseAnd();
+    while(peek() && peek().t==='bool' && peek().v==='OR'){
+      next();
+      const r = parseAnd();
+      const a = left, b = r;
+      left = (row, params) => a(row, params) || b(row, params);
+    }
+    return left;
+  }
+  function parseAnd(){
+    let left = parseCmp();
+    while(peek() && peek().t==='bool' && peek().v==='AND'){
+      next();
+      const r = parseCmp();
+      const a = left, b = r;
+      left = (row, params) => a(row, params) && b(row, params);
+    }
+    return left;
+  }
+  function parseCmp(){
+    const left = parsePrimary();
+    if(peek() && peek().t==='op' && peek().v==='='){
+      next();
+      const right = parsePrimary();
+      return (row, params) => String(left(row, params)) === String(right(row, params));
+    }
+    return (row, params) => {
+      const v = left(row, params);
+      return v !== '' && v !== '0' && v !== 0 && v != null;
+    };
+  }
+  function parsePrimary(){
+    const tk = peek();
+    if(!tk) throw new Error("unexpected end of WHERE clause");
+    if(tk.t === '('){
+      next();
+      const e = parseOr();
+      if(!peek() || peek().t !== ')') throw new Error("missing )");
+      next();
+      return e;
+    }
+    if(tk.t === 'param'){
+      next();
+      const idx = paramIdx++;
+      return (row, params) => params[idx];
+    }
+    if(tk.t === 'str'){ next(); return () => tk.v; }
+    if(tk.t === 'num'){ next(); return () => tk.v; }
+    if(tk.t === 'id'){ next(); return row => (tk.v in row ? row[tk.v] : ''); }
+    throw new Error("unexpected token near '" + (tk.v||tk.t) + "'");
+  }
+
+  const fn = parseOr();
+  if(peek()) throw new Error("trailing tokens near '" + (peek().v||peek().t) + "'");
+  return fn;
+}
+
+
+const FIELDS = [
+  ['f_id','id', 'i'],
+  ['f_username','username', 's'],
+  ['f_department','department', 's'],
+  ['f_email','email', 's'],
+  ['f_password','password', 's'],
+];
+
+function getInputs(){
+  const out = {};
+  FIELDS.forEach(([el,col]) => { out[col] = document.getElementById(el).value; });
+  return out;
+}
+
+function buildWhereVulnerable(inp){
+  const parts = [];
+  for(const [,col] of FIELDS){
+    const raw = inp[col];
+    if(raw === '') continue;
+    if(col === 'id' && /^[0-9]+$/.test(raw)) parts.push(col + ' = ' + raw);
+    else parts.push(col + " = '" + raw + "'");
+  }
+  return parts.length ? parts.join(' AND ') : '1=1';
+}
+
+function runSelectVulnerable(whereClause){
+  const toks = tokenize(whereClause);
+  const evalRow = makeEvaluator(toks);
+  return TABLE.filter(row => evalRow(row, []));
+}
+
+/* ---------------------------------------------------------------------------
+   PART (b): Prepared Statement Routine (mirrors mysqli->prepare & bind_param)
+   1. prepare(sqlTemplate): compiles the AST with '?' placeholders BEFORE data arrives.
+   2. bind_param(types, values): binds raw values strictly as typed data.
+   3. execute(): runs pre-compiled AST without ever parsing bound data as SQL syntax.
+---------------------------------------------------------------------------- */
+function prepareStatement(whereTemplate){
+  // Step 1: Parse and compile the SQL structure while parameters are still '?'
+  const toks = tokenize(whereTemplate);
+  const compiledEval = makeEvaluator(toks);
+  let boundValues = [];
+
+  return {
+    bind_param(types, ...values){
+      if(types.length !== values.length){
+        throw new Error("Type string length does not match parameter count.");
+      }
+      boundValues = values.map((val, idx) => {
+        const t = types[idx];
+        if(t === 'i'){
+          const parsed = parseInt(val, 10);
+          return Number.isNaN(parsed) ? 0 : parsed; // Coerces non-numeric injection to 0
+        }
+        return String(val); // 's': kept strictly as literal string data
+      });
+    },
+    execute(){
+      // Evaluates pre-compiled query structure using bound data channel
+      return TABLE.filter(row => compiledEval(row, boundValues));
+    }
+  };
+}
+
+function buildPreparedQuery(inp){
+  const parts = [];
+  let types = '';
+  const values = [];
+
+  for(const [, col, typeChar] of FIELDS){
+    const raw = inp[col];
+    if(raw === '') continue;
+    parts.push(col + ' = ?');
+    types += typeChar;
+    values.push(raw);
+  }
+  return {
+    whereTemplate: parts.length ? parts.join(' AND ') : '1=1',
+    types,
+    values
+  };
+}
+
+/* ---------------------------------------------------------------------------
+   Rendering & Mode Switching
+---------------------------------------------------------------------------- */
+function esc(s){
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function getMode(){
+  return document.querySelector('input[name="mode"]:checked').value;
+}
+
+function renderResults(rows){
+  const box = document.getElementById('results');
+  if(!rows || rows.length === 0){
+    box.innerHTML = '<p><i>0 rows returned.</i></p>';
+    return;
+  }
+  let html = '<table border="1" cellpadding="4" cellspacing="0"><thead><tr>'
+    + COLS.map(c => '<th>' + c + '</th>').join('') + '</tr></thead><tbody>';
+  for(const r of rows){
+    html += '<tr>' + COLS.map(c => '<td>' + esc(r[c]) + '</td>').join('') + '</tr>';
+  }
+  html += '</tbody></table>';
+  box.innerHTML = html;
+}
+
+function doSearch(){
+  const inp = getInputs();
+  const mode = getMode();
+  const channelView = document.getElementById('channel_view');
+  const status = document.getElementById('status');
+
+  if(mode === 'vulnerable'){
+    // PART (a)
+    const where = buildWhereVulnerable(inp);
+    const fullSql = 'SELECT * FROM users WHERE ' + where + ';';
+    channelView.innerHTML =
+      '<p><b>Single Channel (Code + Data mixed together):</b></p>' +
+      '<pre id="query">' + esc(fullSql) + '</pre>';
+
+    try{
+      const rows = runSelectVulnerable(where);
+      if(rows.length > 0 && /--|\bOR\b/i.test(where)){
+        status.innerHTML = '<b>[INJECTION SUCCEEDED - PART A]</b> Returned ' + rows.length +
+          ' row(s). Injected SQL syntax altered the query logic.';
+      } else {
+        status.innerHTML = '[OK - PART A] Returned ' + rows.length + ' row(s).';
+      }
+      renderResults(rows);
+    }catch(e){
+      status.innerHTML = '<b>[SQL ERROR - PART A]</b> ' + esc(e.message);
+      renderResults([]);
+    }
+  } else {
+    // PART (b)
+    const { whereTemplate, types, values } = buildPreparedQuery(inp);
+    const sqlTemplate = 'SELECT * FROM users WHERE ' + whereTemplate + ';';
+
+    channelView.innerHTML =
+      '<p><b>1. Code Channel — <code>prepare($sql)</code> (compiled before data arrives):</b></p>' +
+      '<pre>' + esc(sqlTemplate) + '</pre>' +
+      '<p><b>2. Data Channel — <code>bind_param("' + esc(types) + '", ...)</code> (treated strictly as literal values):</b></p>' +
+      '<pre>' + (values.length ? esc(JSON.stringify(values)) : '[] (no parameters bound)') + '</pre>';
+
+    try{
+      const stmt = prepareStatement(whereTemplate);
+      if(values.length > 0){
+        stmt.bind_param(types, ...values);
+      }
+      const rows = stmt.execute();
+      const hasAttackChars = values.some(v => /['";]|--|\bOR\b/i.test(v));
+      if(hasAttackChars){
+        status.innerHTML = '<b>[INJECTION BLOCKED - PART B]</b> Returned ' + rows.length +
+          ' row(s). Quotes, comments (<code>--</code>), and <code>OR</code> were treated as literal data, not SQL commands.';
+      } else {
+        status.innerHTML = '[OK - PART B] Prepared statement executed safely. Returned ' + rows.length + ' row(s).';
+      }
+      renderResults(rows);
+    }catch(e){
+      status.innerHTML = '<b>[ERROR]</b> ' + esc(e.message);
+      renderResults([]);
+    }
+  }
+}
+
+function clearForm(){
+  FIELDS.forEach(([el]) => document.getElementById(el).value = '');
+  document.getElementById('status').innerHTML = '';
+  document.getElementById('results').innerHTML = '<p><i>Run a search to see rows.</i></p>';
+  doSearch();
+}
+
+function presetLogin(){
+  FIELDS.forEach(([el]) => document.getElementById(el).value = '');
+  document.getElementById('f_username').value = "admin' -- ";
+  document.getElementById('f_password').value = "anything";
+  doSearch();
+}
+
+function presetDumpAll(){
+  FIELDS.forEach(([el]) => document.getElementById(el).value = '');
+  document.getElementById('f_department').value = "' OR '1'='1";
+  doSearch();
+}
+</script>
+</body>
+</html>
